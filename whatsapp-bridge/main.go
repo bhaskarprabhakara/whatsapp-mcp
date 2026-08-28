@@ -37,6 +37,21 @@ var (
 	webhookURL    string
 	mediaBasePath string
 	filterConfig  *FilterConfig
+
+	// Durable webhook delivery. webhookStore points at the message store's DB
+	// (set in main after NewMessageStore); webhookSignal wakes the flusher for
+	// prompt delivery instead of waiting for the next poll tick.
+	webhookStore  *MessageStore
+	webhookSignal = make(chan struct{}, 1)
+)
+
+// Webhook delivery tuning.
+const (
+	webhookMaxBackoff   = 300 * time.Second     // cap between retries
+	webhookFlushBatch   = 50                     // rows drained per flush pass
+	webhookPollInterval = 2 * time.Second        // flusher wakeup cadence
+	webhookMaxAge       = 7 * 24 * time.Hour     // drop undeliverable rows older than this
+	webhookHTTPTimeout  = 5 * time.Second        // per-delivery HTTP timeout
 )
 
 // FilterConfig holds message filtering rules loaded from filter.json
@@ -175,6 +190,30 @@ func NewMessageStore(storePath string) (*MessageStore, error) {
 	}
 
 	db.Exec("ALTER TABLE messages ADD COLUMN direct_path TEXT")
+
+	// Durable webhook outbox (transactional-outbox pattern). Every outbound
+	// webhook is persisted here BEFORE delivery so that backend downtime — or a
+	// bridge restart mid-flight — no longer silently drops inbound WhatsApp
+	// messages at ingress (root cause of the 158 lost posts in india.log, Aug
+	// 2026). A background flusher delivers rows with exponential backoff and
+	// deletes them on success; undelivered rows replay automatically on the
+	// next bridge start.
+	_, err = db.Exec(`
+		CREATE TABLE IF NOT EXISTS webhook_outbox (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			event TEXT NOT NULL,
+			url TEXT NOT NULL,
+			payload TEXT NOT NULL,
+			attempts INTEGER NOT NULL DEFAULT 0,
+			next_attempt_at INTEGER NOT NULL DEFAULT 0,
+			created_at INTEGER NOT NULL DEFAULT 0
+		);
+		CREATE INDEX IF NOT EXISTS idx_webhook_outbox_due ON webhook_outbox(next_attempt_at);
+	`)
+	if err != nil {
+		db.Close()
+		return nil, fmt.Errorf("failed to create webhook_outbox table: %v", err)
+	}
 
 	return &MessageStore{db: db}, nil
 }
@@ -772,7 +811,10 @@ func extractDirectPathFromURL(rawURL string) string {
 	return "/" + parts[1]
 }
 
-// Emit webhook events for message and connection events
+// Emit webhook events for message and connection events. The payload is
+// persisted to the durable outbox first; a background flusher delivers it with
+// retry/backoff. This guarantees that a downed backend or a bridge restart no
+// longer drops the event — it is redelivered when the backend returns.
 func emitWebhook(webhookURLTarget, event string, payload map[string]interface{}) {
 	if webhookURLTarget == "" {
 		return
@@ -784,15 +826,143 @@ func emitWebhook(webhookURLTarget, event string, payload map[string]interface{})
 	if err != nil {
 		return
 	}
-	go func() {
-		client := &http.Client{Timeout: 5 * time.Second}
-		resp, err := client.Post(webhookURLTarget, "application/json", bytes.NewReader(data))
-		if err != nil {
-			fmt.Printf("Webhook error: %v\n", err)
-			return
+
+	// Fallback: if the outbox isn't wired yet (should not happen after main
+	// initializes it), fire the legacy fire-and-forget POST so we degrade to
+	// prior behavior rather than losing the event silently.
+	if webhookStore == nil {
+		go func() {
+			client := &http.Client{Timeout: webhookHTTPTimeout}
+			resp, postErr := client.Post(webhookURLTarget, "application/json", bytes.NewReader(data))
+			if postErr != nil {
+				fmt.Printf("Webhook error (no outbox): %v\n", postErr)
+				return
+			}
+			defer resp.Body.Close()
+		}()
+		return
+	}
+
+	now := time.Now().Unix()
+	_, err = webhookStore.db.Exec(
+		`INSERT INTO webhook_outbox (event, url, payload, attempts, next_attempt_at, created_at)
+		 VALUES (?, ?, ?, 0, ?, ?)`,
+		event, webhookURLTarget, string(data), now, now,
+	)
+	if err != nil {
+		// Persisting failed — fall back to a direct send so we still try.
+		fmt.Printf("Webhook enqueue error: %v\n", err)
+		go func() {
+			client := &http.Client{Timeout: webhookHTTPTimeout}
+			resp, postErr := client.Post(webhookURLTarget, "application/json", bytes.NewReader(data))
+			if postErr == nil {
+				resp.Body.Close()
+			}
+		}()
+		return
+	}
+	// Wake the flusher for prompt delivery (non-blocking).
+	select {
+	case webhookSignal <- struct{}{}:
+	default:
+	}
+}
+
+// webhookFlusher runs for the life of the process, draining the durable outbox.
+// It wakes on either a periodic tick or an enqueue signal, so freshly enqueued
+// events deliver within milliseconds when the backend is up while still
+// retrying older rows on the poll cadence when it is down.
+func webhookFlusher() {
+	if webhookStore == nil {
+		return
+	}
+	ticker := time.NewTicker(webhookPollInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+		case <-webhookSignal:
 		}
-		defer resp.Body.Close()
-	}()
+		flushDueWebhooks()
+	}
+}
+
+// flushDueWebhooks delivers every outbox row whose next_attempt_at is due.
+// Success deletes the row; failure schedules an exponential-backoff retry.
+// Rows older than webhookMaxAge are dropped (with a log) to bound growth if the
+// backend is permanently gone.
+func flushDueWebhooks() {
+	if webhookStore == nil {
+		return
+	}
+	now := time.Now().Unix()
+	rows, err := webhookStore.db.Query(
+		`SELECT id, url, payload, attempts, created_at FROM webhook_outbox
+		 WHERE next_attempt_at <= ? ORDER BY id LIMIT ?`,
+		now, webhookFlushBatch,
+	)
+	if err != nil {
+		fmt.Printf("Webhook outbox query error: %v\n", err)
+		return
+	}
+	type outboxRow struct {
+		id        int64
+		url       string
+		payload   string
+		attempts  int
+		createdAt int64
+	}
+	var batch []outboxRow
+	for rows.Next() {
+		var r outboxRow
+		if scanErr := rows.Scan(&r.id, &r.url, &r.payload, &r.attempts, &r.createdAt); scanErr != nil {
+			continue
+		}
+		batch = append(batch, r)
+	}
+	rows.Close()
+
+	client := &http.Client{Timeout: webhookHTTPTimeout}
+	for _, r := range batch {
+		// Drop rows that have been undeliverable for too long.
+		if r.createdAt > 0 && time.Since(time.Unix(r.createdAt, 0)) > webhookMaxAge {
+			webhookStore.db.Exec(`DELETE FROM webhook_outbox WHERE id = ?`, r.id)
+			fmt.Printf("Webhook outbox: dropping id=%d after %s (attempts=%d)\n", r.id, webhookMaxAge, r.attempts)
+			continue
+		}
+
+		resp, postErr := client.Post(r.url, "application/json", bytes.NewReader([]byte(r.payload)))
+		delivered := false
+		if postErr == nil {
+			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+				delivered = true
+			}
+			resp.Body.Close()
+		}
+
+		if delivered {
+			webhookStore.db.Exec(`DELETE FROM webhook_outbox WHERE id = ?`, r.id)
+			if r.attempts > 0 {
+				fmt.Printf("Webhook outbox: delivered id=%d after %d retries\n", r.id, r.attempts)
+			}
+			continue
+		}
+
+		// Failed — schedule exponential backoff (2^attempts s, capped), + jitter.
+		attempts := r.attempts + 1
+		backoff := time.Duration(math.Min(math.Pow(2, float64(attempts)), webhookMaxBackoff.Seconds())) * time.Second
+		jitter := time.Duration(rand.Int63n(int64(time.Second)))
+		next := time.Now().Add(backoff + jitter).Unix()
+		webhookStore.db.Exec(
+			`UPDATE webhook_outbox SET attempts = ?, next_attempt_at = ? WHERE id = ?`,
+			attempts, next, r.id,
+		)
+		if postErr != nil {
+			fmt.Printf("Webhook outbox: id=%d attempt %d failed (%v), retry in %s\n", r.id, attempts, postErr, backoff)
+		} else {
+			fmt.Printf("Webhook outbox: id=%d attempt %d non-2xx, retry in %s\n", r.id, attempts, backoff)
+		}
+	}
 }
 
 // Start a REST API server to expose the WhatsApp client functionality
@@ -990,6 +1160,11 @@ func main() {
 		return
 	}
 	defer messageStore.Close()
+
+	// Wire the durable webhook outbox + start its background flusher. On start
+	// this immediately replays any events left undelivered by a prior downtime.
+	webhookStore = messageStore
+	go webhookFlusher()
 
 	// Setup event handling for messages and history sync
 	client.AddEventHandler(func(evt interface{}) {
